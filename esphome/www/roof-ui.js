@@ -8,6 +8,8 @@
     remote: 'Remote Enabled', swap: 'Swap Directions', state: 'Roof State',
     left: 'Roof Travel Left', position: 'Roof Position', wifi: 'Roof Controller WiFi', uptime: 'Roof Controller Uptime',
     markOpen: 'Mark Roof Open', markClosed: 'Mark Roof Closed', reset: 'Roof Controller Last Reset', heap: 'Roof Controller Free Memory',
+    learnA: 'Learn Remote A', learnB: 'Learn Remote B', forget: 'Forget Learned Remote', rf: 'Remote Learn Status',
+    mount: 'Mount Status',
   };
   const key = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
 
@@ -34,6 +36,9 @@ h1{margin:0;font-size:1.25rem;font-weight:800}h1 small{display:block;font-size:.
 .bar{height:8px;background:var(--panel2);border-radius:99px;overflow:hidden;margin-top:10px}
 .bar i{display:block;height:100%;width:0;background:var(--warn);border-radius:99px;transition:width .6s linear}
 .note{color:var(--muted);font-size:.78rem;margin-top:8px}
+.mount{display:flex;align-items:center;gap:8px;margin-top:12px;padding:9px 12px;border-radius:12px;background:var(--panel2);font-size:.9rem;font-weight:600}
+.mount i{width:10px;height:10px;border-radius:50%;flex:none;background:var(--muted)}
+.mount.ok i{background:var(--open)}.mount.bad{color:var(--stop)}.mount.bad i{background:var(--stop)}.mount.unk{color:var(--warn)}.mount.unk i{background:var(--warn)}
 .actions{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .big{position:relative;overflow:hidden;border:0;border-radius:20px;min-height:118px;color:#fff;font-family:inherit;font-weight:800;font-size:1.45rem;line-height:1.2;cursor:pointer;
 display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .12s,filter .2s}
@@ -104,6 +109,7 @@ input[type=file]{color:var(--muted);max-width:100%}
     </div>
     <div class="status"><b id="stateTxt">—</b><span id="leftTxt"></span></div>
     <div class="bar"><i id="bar"></i></div>
+    <div class="mount unk" id="mount"><i></i><span id="mountTxt">التلسكوب: حالة غير معروفة</span></div>
     <div class="note">الموقع محسوب من وقت الحركة (28 ثانية من مغلق إلى مفتوح). الكاميرا و Ekos هما التأكيد الحقيقي.</div>
   </section>
 
@@ -122,6 +128,9 @@ input[type=file]{color:var(--muted);max-width:100%}
       <div class="row"><div><b>تحديث البرنامج</b><small>ملف firmware.bin من الماك</small>
         <div style="margin-top:8px"><input type="file" id="fw" accept=".bin"></div><div class="prog"><i id="fwBar"></i></div></div>
         <button class="btn" id="fwBtn">رفع</button></div>
+      <div class="row"><div><b>ريموت بزرّين</b><small>اضغط «تعلّم \u2066A\u2069» ثم اضغط زر \u2066A\u2069 في الريموت خلال 30 ثانية، وبنفس الطريقة \u2066B\u2069. زر \u2066A\u2069 يفتح وزر \u2066B\u2069 يغلق، وأي زر منهما أثناء الحركة يوقف السقف. يعمل فقط والريموت مفعّل.</small>
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn" id="lA">تعلّم \u2066A\u2069 (فتح)</button><button class="btn" id="lB">تعلّم \u2066B\u2069 (إغلاق)</button><button class="btn danger" id="lX">مسح</button></div>
+        <small id="rfStat" style="display:block;margin-top:6px">—</small></div></div>
       <div class="row"><div><b>تصحيح الحالة</b><small>لو الحالة المعروضة خطأ. لا يحرّك السقف، فقط يصحح ما يتذكره الجهاز.</small>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn" id="mOpen">السقف مفتوح الآن</button><button class="btn" id="mClosed">السقف مغلق الآن</button></div></div></div>
       <div class="row"><div><b>إعادة تشغيل الجهاز</b><small>لا يحرّك السقف</small></div><button class="btn danger" id="rst">إعادة تشغيل</button></div>
@@ -167,11 +176,17 @@ input[type=file]{color:var(--muted);max-width:100%}
     $('bar').style.width = state === 'unknown' ? '0%' : `${Math.round(pos * 100)}%`;
     $('bar').style.background = moving ? 'var(--warn)' : 'var(--open)';
     $('app').classList.toggle('moving', moving);
-    $('bOpen').disabled = state === 'opening' || state === 'open';
-    $('bClose').disabled = state === 'closing' || state === 'closed';
+    const mount = S[key(N.mount)] || 'unknown';
+    const mEl = $('mount');
+    mEl.className = 'mount ' + (mount === 'parked' ? 'ok' : mount === 'unparked' ? 'bad' : 'unk');
+    $('mountTxt').textContent = mount === 'parked' ? 'التلسكوب في وضع Park ✓'
+      : mount === 'unparked' ? 'التلسكوب ليس في وضع Park · الإغلاق ممنوع'
+      : 'حالة التلسكوب غير معروفة (لا يصل شيء من StellarMate)';
+    $('bOpen').disabled = state === 'opening';      // opening is always allowed: it moves away from the telescope
+    $('bClose').disabled = state === 'closing' || state === 'closed' || mount === 'unparked';
     $('bStop').disabled = !moving;
-    $('bOpen').querySelector('small').textContent = state === 'opening' ? 'يفتح الآن' : state === 'open' ? 'مفتوح بالفعل' : (state === 'stopped' ? 'اضغط مطولاً للإكمال' : 'اضغط مطولاً');
-    $('bClose').querySelector('small').textContent = state === 'closing' ? 'يُغلق الآن' : state === 'closed' ? 'مغلق بالفعل' : (state === 'stopped' ? 'اضغط مطولاً للإكمال' : 'اضغط مطولاً');
+    $('bOpen').querySelector('small').textContent = state === 'opening' ? 'يفتح الآن' : state === 'open' ? 'مفتوح (اضغط لو هذا خطأ)' : (state === 'stopped' ? 'اضغط مطولاً للإكمال' : 'اضغط مطولاً');
+    $('bClose').querySelector('small').textContent = mount === 'unparked' ? 'اعمل Park للتلسكوب أولاً' : state === 'closing' ? 'يُغلق الآن' : state === 'closed' ? 'مغلق بالفعل' : (state === 'stopped' ? 'اضغط مطولاً للإكمال' : 'اضغط مطولاً');
     const sw = (id, k) => $(id).setAttribute('aria-checked', S[key(k)] === true ? 'true' : 'false');
     sw('swRemote', N.remote); sw('swSwap', N.swap);
     const w = S[key(N.wifi)]; $('wifi').textContent = w != null ? `\u2066${Math.round(w)} dBm\u2069 ${w > -60 ? '(ممتاز)' : w > -72 ? '(جيد)' : '(ضعيف)'}` : '—';
@@ -184,7 +199,20 @@ input[type=file]{color:var(--muted);max-width:100%}
   function renderDiag() {
     const r = S[key(N.reset)]; if (r != null) { const m = RESET_AR.find(([re]) => re.test(r)); $('rst2').textContent = (m ? m[1] + ' · ' : '') + r; }
     const h = S[key(N.heap)]; if (h != null) $('heap').textContent = `\u2066${Math.round(h / 1024 * 10) / 10} KB\u2069`;
+    const rf = S[key(N.rf)];
+    if (rf) {
+      const [mode, a, b] = String(rf).split(';');
+      const show = c => !c || /^0+$/.test(c) ? 'غير متعلَّم' : `\u2066${c}\u2069`;
+      const learning = mode === 'A' || mode === 'B';
+      $('rfStat').textContent = learning ? `⏳ اضغط الآن زر \u2066${mode}\u2069 في الريموت…` : `زر \u2066A\u2069 (فتح): ${show(a)}   ·   زر \u2066B\u2069 (إغلاق): ${show(b)}`;
+      $('rfStat').style.color = learning ? 'var(--warn)' : '';
+      if (rfStat.prev && rfStat.prev.mode !== mode && !learning && rfStat.prev.mode !== 'idle') {
+        toast(rfStat.prev.a !== a || rfStat.prev.b !== b ? 'تم تعلّم الزر ✓' : 'انتهى وقت التعلّم بدون إشارة');
+      }
+      rfStat.prev = { mode, a, b };
+    }
   }
+  const rfStat = {};
 
   // ------------------------------------------------------------------ events
   let es, alive = 0;
@@ -202,7 +230,7 @@ input[type=file]{color:var(--muted);max-width:100%}
     es.addEventListener('log', (e) => {
       const line = String(e.data).replace(/\x1b\[[0-9;]*m/g, '');
       const div = document.createElement('div');
-      div.className = /^\[E\]|\[E\]\[/.test(line) ? 'e' : /\[W\]/.test(line) ? 'w' : /roof|Remote|Directions/.test(line) ? 'i' : '';
+      div.className = /^\[E\]|\[E\]\[/.test(line) ? 'e' : /\[W\]/.test(line) ? 'w' : /roof|Remote|remote|Directions|mount/.test(line) ? 'i' : '';
       div.textContent = line; const log = $('log'); log.appendChild(div);
       while (log.childElementCount > 120) log.firstChild.remove();
       log.scrollTop = log.scrollHeight;
@@ -224,7 +252,12 @@ input[type=file]{color:var(--muted);max-width:100%}
     btn.addEventListener('contextmenu', e => e.preventDefault());
   }
   hold($('bOpen'), async () => { if (await act('button', N.open, 'press')) toast('أُرسل أمر الفتح'); });
-  hold($('bClose'), async () => { if (await act('button', N.close, 'press')) toast('أُرسل أمر الإغلاق'); });
+  hold($('bClose'), async () => {
+    const mount = S[key(N.mount)] || 'unknown';
+    if (mount === 'unparked') { toast('الإغلاق ممنوع: التلسكوب ليس في وضع Park'); return; }
+    if (mount !== 'parked' && !confirm('حالة التلسكوب غير معروفة.\nتأكد بعينك أنه في وضع Park وأن السقف لن يصطدم به.\n\nإغلاق السقف الآن؟')) return;
+    if (await act('button', N.close, 'press')) toast('أُرسل أمر الإغلاق');
+  });
   $('bStop').addEventListener('click', async () => { if (await act('button', N.stop, 'press')) toast('أُرسل أمر الإيقاف'); });
 
   const toggle = (id, name, on, off) => $(id).addEventListener('click', async () => {
@@ -237,6 +270,14 @@ input[type=file]{color:var(--muted);max-width:100%}
   const mark = (id, name, msg) => $(id).addEventListener('click', async () => { if (await act('button', name, 'press')) toast(msg); });
   mark('mOpen', N.markOpen, 'تم: الجهاز يعتبر السقف مفتوحاً');
   mark('mClosed', N.markClosed, 'تم: الجهاز يعتبر السقف مغلقاً');
+
+  mark('lA', N.learnA, 'اضغط زر A في الريموت خلال 30 ثانية');
+  mark('lB', N.learnB, 'اضغط زر B في الريموت خلال 30 ثانية');
+  let fgArmed = 0;
+  $('lX').addEventListener('click', async () => {
+    if (Date.now() - fgArmed > 3000) { fgArmed = Date.now(); $('lX').textContent = 'اضغط للتأكيد'; setTimeout(() => $('lX').textContent = 'مسح', 3000); return; }
+    if (await act('button', N.forget, 'press')) toast('تم مسح الريموت المتعلَّم');
+  });
 
   let rstArmed = 0;
   $('rst').addEventListener('click', async () => {

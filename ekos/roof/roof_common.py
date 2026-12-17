@@ -276,6 +276,90 @@ def esp_state():
         return "unknown"
 
 
+# ------------------------------------------------------------------ telescope park state (INDI)
+# Defaults, so an older roof_config.py without these lines still works.
+for _k, _v in (("MOUNT_CHECK", True), ("MOUNT_DEVICE", "EQMod Mount"), ("INDI_HOST", "localhost"),
+               ("INDI_PORT", 7624), ("MOUNT_REPORT_SECONDS", 10)):
+    if not hasattr(C, _k):
+        setattr(C, _k, _v)
+
+
+def mount_parked():
+    """True = parked, False = NOT parked (or still parking), None = can't tell
+    (INDI server not running, mount not connected, indi_getprop missing).
+
+    On StellarMate indi_getprop keeps printing while the mount sends updates
+    and does not exit by itself, so read its output as it comes and stop as
+    soon as the PARK value is known."""
+    import select
+    dev = C.MOUNT_DEVICE
+    cmd = ["indi_getprop", "-h", str(C.INDI_HOST), "-p", str(C.INDI_PORT), "-t", "3",
+           "%s.TELESCOPE_PARK.PARK" % dev, "%s.TELESCOPE_PARK._STATE" % dev]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        log.warning("mount: indi_getprop failed: %s", e)
+        return None
+    vals, buf, park_at = {}, b"", None
+    deadline = time.time() + 5
+    try:
+        while time.time() < deadline:
+            if "PARK" in vals and ("_STATE" in vals or time.time() - park_at > 0.7):
+                break
+            ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                k, sep, v = line.decode(errors="replace").partition("=")
+                if sep:
+                    name = k.strip().rsplit(".", 1)[-1]
+                    vals[name] = v.strip()
+                    if name == "PARK" and park_at is None:
+                        park_at = time.time()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    park = vals.get("PARK")
+    if park not in ("On", "Off"):
+        return None
+    if park == "Off":
+        return False
+    # PARK=On while the property is Busy means "parking now": not parked yet
+    return vals.get("_STATE", "Ok") != "Busy"
+
+
+def esp_report_mount(parked):
+    """Tell the ESP the park state (it blocks CLOSE while not parked)."""
+    _esp_entity("button", "Mount Parked" if parked else "Mount Unparked", "press", "POST")
+
+
+def check_mount_before_close():
+    """Returns True if closing may go ahead. Also refreshes the ESP's copy."""
+    if not C.MOUNT_CHECK:
+        return True
+    parked = mount_parked()
+    if parked is not None and C.SWITCH_TYPE == "esp":
+        try:
+            esp_report_mount(parked)
+        except Exception as e:
+            log.warning("mount: could not report to the ESP: %s", e)
+    if parked is False:
+        log.error("close REFUSED: the telescope (%s) is NOT parked - park it first", C.MOUNT_DEVICE)
+        return False
+    if parked is None:
+        log.warning("close: telescope park state UNKNOWN (%s not readable from INDI) - closing anyway",
+                    C.MOUNT_DEVICE)
+    return True
+
+
 CLOUD_API = "https://api-us.doiting.com"
 
 

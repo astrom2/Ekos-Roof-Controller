@@ -20,9 +20,17 @@
 #    curl -u user:pass -X POST "http://<IP>/button/Roof%20Open/press"
 #    curl -u user:pass -X POST "http://<IP>/button/Roof%20Close/press"
 #    curl -u user:pass -X POST "http://<IP>/button/Roof%20Stop/press"
+#    curl -u user:pass -X POST "http://<IP>/button/Mount%20Parked/press"
+#    curl -u user:pass -X POST "http://<IP>/button/Mount%20Unparked/press"
+#
+#  Telescope safety: StellarMate reports the mount park state every 10 s.
+#    unparked -> CLOSE is refused (web page, remote and Ekos)
+#    no report for 30 s -> "unknown": CLOSE allowed, with a warning
+#  OPEN is always allowed (it moves the roof away from the telescope).
 # =====================================================================
 
 substitutions:
+  mount_stale_ms: "30000"   # mount report older than this = unknown
   pulse: 1s              # length of one "touch"
   travel_s: "28.0"       # measured full travel time (s)
   margin_s: "2.0"        # extra time before a move counts as finished
@@ -55,6 +63,7 @@ esp8266:
 
 logger:
   logs:
+    button: INFO        # no "Pressed" line for the 10 s mount reports
     debug: WARN
     text_sensor: WARN   # don't print the status every 2 s
     sensor: WARN
@@ -71,6 +80,9 @@ captive_portal:
 
 # Home Assistant connection (optional - harmless if HA is not used)
 api:
+  # No Home Assistant here: without this the ESP reboots itself every
+  # 15 minutes when no API client is connected.
+  reboot_timeout: 0s
   encryption:
     key: !secret api_key
 
@@ -86,6 +98,7 @@ web_server:
   js_url: ""                  # don't load the default page from the internet
   js_include: "www/roof-ui.js"
   auth:
+    type: basic               # the StellarMate scripts log in with basic auth
     username: !secret web_user
     password: !secret web_password
 
@@ -104,6 +117,36 @@ globals:
     restore_value: yes
     initial_value: 'false'
   - id: g_t0             # millis() when the current move started
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # learned 2-button remote (EV1527 fixed code). 0 = not learned yet
+  - id: g_rf_a           # button A: open (or stop while moving)
+    type: uint64_t
+    restore_value: yes
+    initial_value: '0'
+  - id: g_rf_b           # button B: close (or stop while moving)
+    type: uint64_t
+    restore_value: yes
+    initial_value: '0'
+  - id: g_rf_learn       # 0 idle, 1 waiting for A, 2 waiting for B
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: g_rf_last        # last code + time, to make one action per press
+    type: uint64_t
+    restore_value: no
+    initial_value: '0'
+  - id: g_rf_last_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # telescope park state reported by StellarMate: 0 unknown, 1 parked, 2 unparked
+  - id: g_mount
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: g_mount_ms       # millis() of the last report
     type: uint32_t
     restore_value: no
     initial_value: '0'
@@ -187,39 +230,10 @@ script:
             - delay: 300ms
             - switch.turn_on: relay_d1
 
-# --------------------------------------------------------------- commands
-button:
-  # OPEN: ignored while opening or when already fully open.
-  # From a stopped / half-open roof it continues opening.
-  - platform: template
-    id: roof_open
-    name: "Roof Open"
-    icon: mdi:arrow-expand-horizontal
-    on_press:
-      - if:
-          condition:
-            lambda: |-
-              uint32_t now = millis();
-              bool mv = roof::moving(id(g_pos), id(g_dir), id(g_t0), now, ${travel_s}, ${margin_s});
-              if (mv && id(g_dir) > 0) return true;                                   // opening
-              if (!mv && id(g_known) && id(g_pos) >= ${travel_s} - 0.5f) return true;  // open
-              return false;
-          then:
-            - logger.log: "OPEN ignored: roof is already open / opening (wrong? use Mark Roof Closed)"
-          else:
-            - script.execute: touch_open_wire
-            - lambda: |-
-                uint32_t now = millis();
-                float p = roof::current(id(g_pos), id(g_dir), id(g_t0), now, ${travel_s});
-                if (!id(g_known) && id(g_dir) == 0) p = 0.0f;   // unknown: assume a full travel
-                id(g_pos) = p; id(g_dir) = 1; id(g_t0) = now;
-                ESP_LOGI("roof", "OPEN pulse (from %.1f s, %.1f s to go)", p, ${travel_s} - p);
-
-  - platform: template
-    id: roof_close
-    name: "Roof Close"
-    icon: mdi:arrow-collapse-horizontal
-    on_press:
+  # the old CLOSE logic, run only after the telescope check above
+  - id: close_checked
+    mode: single
+    then:
       - if:
           condition:
             lambda: |-
@@ -238,6 +252,124 @@ button:
                 if (!id(g_known) && id(g_dir) == 0) p = ${travel_s};   // unknown: assume a full travel
                 id(g_pos) = p; id(g_dir) = -1; id(g_t0) = now;
                 ESP_LOGI("roof", "CLOSE pulse (from %.1f s, %.1f s to go)", p, p);
+
+  - id: rf_learn_timeout   # learning mode ends by itself after 30 s
+    mode: restart
+    then:
+      - delay: 30s
+      - lambda: |-
+          if (id(g_rf_learn) != 0) {
+            id(g_rf_learn) = 0;
+            ESP_LOGW("remote", "learning timed out (no code received)");
+          }
+
+# --------------------------------------------------------------- commands
+button:
+  # learn the 2-button remote: press here, then press the key on the remote
+  - platform: template
+    name: "Learn Remote A"
+    icon: mdi:remote
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(g_rf_learn) = 1;
+          ESP_LOGI("remote", "learning A: press button A on the remote (30 s)");
+      - script.execute: rf_learn_timeout
+  - platform: template
+    name: "Learn Remote B"
+    icon: mdi:remote
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(g_rf_learn) = 2;
+          ESP_LOGI("remote", "learning B: press button B on the remote (30 s)");
+      - script.execute: rf_learn_timeout
+  - platform: template
+    name: "Forget Learned Remote"
+    icon: mdi:remote-off
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(g_rf_a) = 0; id(g_rf_b) = 0; id(g_rf_learn) = 0;
+          ESP_LOGW("remote", "learned remote forgotten (A and B cleared)");
+
+  # OPEN: only ignored while already opening. It is allowed even when the
+  # estimate says "open": the estimate can be wrong, and opening moves the
+  # roof AWAY from the telescope, so it must never be blocked.
+  - platform: template
+    id: roof_open
+    name: "Roof Open"
+    icon: mdi:arrow-expand-horizontal
+    on_press:
+      - if:
+          condition:
+            lambda: |-
+              uint32_t now = millis();
+              bool mv = roof::moving(id(g_pos), id(g_dir), id(g_t0), now, ${travel_s}, ${margin_s});
+              return mv && id(g_dir) > 0;                                             // opening
+          then:
+            - logger.log: "OPEN ignored: roof is already opening"
+          else:
+            - script.execute: touch_open_wire
+            - lambda: |-
+                uint32_t now = millis();
+                float p = roof::current(id(g_pos), id(g_dir), id(g_t0), now, ${travel_s});
+                if (id(g_dir) == 0 && (!id(g_known) || p >= ${travel_s} - 0.5f)) p = 0.0f;   // unknown / "open": assume a full travel
+                id(g_pos) = p; id(g_dir) = 1; id(g_t0) = now;
+                ESP_LOGI("roof", "OPEN pulse (from %.1f s, %.1f s to go)", p, ${travel_s} - p);
+
+  - platform: template
+    id: roof_close
+    name: "Roof Close"
+    icon: mdi:arrow-collapse-horizontal
+    on_press:
+      - if:
+          condition:
+            lambda: 'return roof::mount(id(g_mount), id(g_mount_ms), millis(), ${mount_stale_ms}) == 2;'
+          then:
+            - logger.log:
+                level: WARN
+                format: "CLOSE BLOCKED: the telescope is NOT parked - park it first"
+          else:
+            - if:
+                condition:
+                  lambda: 'return roof::mount(id(g_mount), id(g_mount_ms), millis(), ${mount_stale_ms}) == 0;'
+                then:
+                  - logger.log:
+                      level: WARN
+                      format: "CLOSE with telescope state UNKNOWN (no report from StellarMate) - make sure it is parked"
+            - script.execute: close_checked
+
+  # telescope park state, pressed by StellarMate (roof_mount_watch.py) every 10 s
+  - platform: template
+    id: mount_parked_btn
+    name: "Mount Parked"
+    icon: mdi:telescope
+    entity_category: config
+    on_press:
+      - lambda: |-
+          if (roof::mount(id(g_mount), id(g_mount_ms), millis(), ${mount_stale_ms}) != 1)
+            ESP_LOGI("mount", "telescope PARKED (StellarMate)");
+          id(g_mount) = 1; id(g_mount_ms) = millis();
+  - platform: template
+    id: mount_unparked_btn
+    name: "Mount Unparked"
+    icon: mdi:telescope
+    entity_category: config
+    on_press:
+      - lambda: |-
+          if (roof::mount(id(g_mount), id(g_mount_ms), millis(), ${mount_stale_ms}) != 2)
+            ESP_LOGW("mount", "telescope NOT parked (StellarMate) - closing is blocked");
+          id(g_mount) = 2; id(g_mount_ms) = millis();
+      # the telescope was unparked while the roof is closing: stop the roof
+      - if:
+          condition:
+            lambda: 'return id(g_dir) < 0 && roof::moving(id(g_pos), id(g_dir), id(g_t0), millis(), ${travel_s}, ${margin_s});'
+          then:
+            - logger.log:
+                level: WARN
+                format: "telescope unparked while the roof is CLOSING -> STOP"
+            - button.press: roof_stop
 
   # STOP = touch the SAME wire again, only while the roof is moving.
   # The position is frozen where it stopped.
@@ -298,6 +430,10 @@ interval:
           }
 
 # --------------------------------------------------------------- 433 MHz remote
+# Two remotes are supported:
+#  1) the old 4-key remote below (codes written in this file)
+#  2) any fixed-code EV1527 2-key remote learned from the web page
+#     (Settings -> Learn A / Learn B). Codes are kept in flash.
 # Remote: EV1527 fixed code, address 0x36F27 (captured with rtl_433).
 # Every press sends the same 24-bit code 6-7 times; the binary sensors below
 # turn that into ONE action per press (a second touch would mean STOP!).
@@ -311,6 +447,48 @@ remote_receiver:
   filter: 250us
   idle: 4ms
   buffer_size: 2kb
+  # learned 2-button remote: A = open, B = close, either one while moving = stop
+  on_rc_switch:
+    - lambda: |-
+        const uint64_t code = x.code;
+        const uint32_t now = millis();
+        // the remote repeats its code many times per press -> one action per press
+        const bool repeat = code == id(g_rf_last) && (now - id(g_rf_last_ms)) < 800;
+        id(g_rf_last) = code; id(g_rf_last_ms) = now;
+        if (repeat || code == 0) return;
+
+        if (id(g_rf_learn) == 1 || id(g_rf_learn) == 2) {
+          const bool is_a = id(g_rf_learn) == 1;
+          const uint64_t other = is_a ? id(g_rf_b) : id(g_rf_a);
+          if (code == other) {
+            ESP_LOGW("remote", "code %06X is already button %s - press the other button",
+                     (unsigned) (code & 0xFFFFFFFFULL), is_a ? "B" : "A");
+            return;
+          }
+          if (is_a) id(g_rf_a) = code; else id(g_rf_b) = code;
+          id(g_rf_learn) = 0;
+          ESP_LOGI("remote", "learned button %s = %06X (protocol %u)",
+                   is_a ? "A" : "B", (unsigned) (code & 0xFFFFFFFFULL), (unsigned) x.protocol);
+          return;
+        }
+
+        const bool is_a = id(g_rf_a) != 0 && code == id(g_rf_a);
+        const bool is_b = id(g_rf_b) != 0 && code == id(g_rf_b);
+        if (!is_a && !is_b) return;
+        if (!id(remote_enabled).state) {
+          ESP_LOGI("remote", "button %s ignored: remote is disabled", is_a ? "A" : "B");
+          return;
+        }
+        if (roof::moving(id(g_pos), id(g_dir), id(g_t0), now, ${travel_s}, ${margin_s})) {
+          ESP_LOGI("remote", "button %s while moving -> STOP", is_a ? "A" : "B");
+          id(roof_stop).press();
+        } else if (is_a) {
+          ESP_LOGI("remote", "button A -> OPEN");
+          id(roof_open).press();
+        } else {
+          ESP_LOGI("remote", "button B -> CLOSE");
+          id(roof_close).press();
+        }
 
 binary_sensor:
   - platform: remote_receiver
@@ -413,6 +591,24 @@ sensor:
 
 # estimated from the travel time (the camera / Ekos stay the real check)
 text_sensor:
+  # "idle|A|B;<code A>;<code B>" for the web page (000000 = not learned)
+  - platform: template
+    name: "Remote Learn Status"
+    entity_category: diagnostic
+    update_interval: 1s
+    lambda: |-
+      char buf[40];
+      const char *st = id(g_rf_learn) == 1 ? "A" : id(g_rf_learn) == 2 ? "B" : "idle";
+      snprintf(buf, sizeof(buf), "%s;%06X;%06X", st,
+               (unsigned) (id(g_rf_a) & 0xFFFFFFFFULL), (unsigned) (id(g_rf_b) & 0xFFFFFFFFULL));
+      return {buf};
+  - platform: template
+    name: "Mount Status"           # parked | unparked | unknown (from StellarMate)
+    icon: mdi:telescope
+    update_interval: 2s
+    lambda: |-
+      int m = roof::mount(id(g_mount), id(g_mount_ms), millis(), ${mount_stale_ms});
+      return {m == 1 ? "parked" : m == 2 ? "unparked" : "unknown"};
   - platform: debug
     reset_reason:
       name: "Roof Controller Last Reset"

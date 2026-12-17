@@ -17,7 +17,7 @@ import time
 
 import roof_config as C
 from roof_common import (log, roof_state, last_press, record_press, press_button, switch_query,
-                         esp_command, esp_state)
+                         esp_command, esp_state, check_mount_before_close)
 
 
 def _press_age():
@@ -70,10 +70,12 @@ def esp_open_roof():
     if st["fresh"] and st["live"] == "open":
         log.info("open: camera already sees the roof open")
         return 0
-    if _esp_state_or_none() in ("open", "opening"):
-        # never touch the open wire again at the end of travel / while opening
-        log.info("open: ESP says the roof is already open/opening - nothing sent")
+    if _esp_state_or_none() == "opening":
+        # a second touch while opening would STOP the roof
+        log.info("open: ESP says the roof is already opening - nothing sent")
         return 0
+    # ESP "open" is only a time estimate and can be wrong (Dec 2026: the roof
+    # stayed stuck near the telescope), so OPEN is still sent in that case.
     age, last = _press_age()
     if last == "open" and age < C.PRESS_COOLDOWN_SECONDS:
         log.info("open: already opening (sent %.0fs ago)", age)
@@ -97,8 +99,10 @@ def esp_close_roof():
         log.info("close: already closing (sent %.0fs ago)", age)
         return 0
     _wait_other_direction("close")
-    # CLOSE is a separate wire, so it is safe even when the camera can't see:
-    # Ekos only calls park after the telescope is parked (Mount locks).
+    # Never close onto the telescope: Ekos' "Mount locks" only guards Park,
+    # not the Close (shutter) button, so check the mount here as well.
+    if not check_mount_before_close():
+        return 1
     esp_command("close")
     record_press("close")
     return 0
@@ -153,6 +157,8 @@ def open_roof():
 def close_roof():
     st = roof_state()
     age, target = _press_age()
+    if st["live"] != "closed" and not check_mount_before_close():
+        return 1
 
     if st["live"] == "closed":
         log.info("close: roof already closed")

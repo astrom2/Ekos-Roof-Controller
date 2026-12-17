@@ -41,6 +41,18 @@ LOCAL_TIMEOUT = 5                   # seconds to wait for the switch to answer l
 # Your password is NOT saved - only the device key is.
 USE_CLOUD_FALLBACK = True
 
+# ---------------- Telescope safety (mount park check) ----------------
+# Before every CLOSE the scripts ask INDI whether the telescope is parked.
+#   not parked  -> CLOSE is refused (Ekos shows the park as failed)
+#   can't tell  -> CLOSE goes ahead, with a warning in the log
+# roof_mount_watch.py also sends the park state to the ESP every 10 s, so the
+# ESP web page and the 433 remote refuse to close too.
+MOUNT_CHECK = True
+MOUNT_DEVICE = "EQMod Mount"        # <-- CHECK: exact name of the mount tab in the INDI Control Panel
+INDI_HOST = "localhost"
+INDI_PORT = 7624
+MOUNT_REPORT_SECONDS = 10           # how often the watcher reports to the ESP (ESP forgets after 30 s)
+
 # ---------------- Camera (EZVIZ TY1) ----------------
 # Enable RTSP first in the EZVIZ app (see README). Password = 6-letter
 # verification code printed on the camera sticker.

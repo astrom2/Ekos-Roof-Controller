@@ -7,8 +7,8 @@
 | في Ekos | السكربت | ماذا يحدث |
 |---|---|---|
 | Connect | `connect.py` | يتأكد أن الـ ESP يرد |
-| Unpark | `unpark.py` | يرسل **فتح** (ولا يرسله لو السقف مفتوح أو يفتح) |
-| Park | `park.py` | يرسل **إغلاق** |
+| Unpark | `unpark.py` | يرسل **فتح** (ولا يرسله لو السقف يفتح الآن) |
+| Park | `park.py` | يرسل **إغلاق**، بعد التأكد من INDI أن التلسكوب Parked |
 | Abort | `abort.py` | يرسل **إيقاف** (يُتجاهل لو السقف واقف) |
 | Status | `status.py` | كل ثانيتين: هل السقف مفتوح بالكامل؟ |
 
@@ -21,6 +21,8 @@
 scp -r ekos-roof-controller/ekos/roof stellarmate@stellarmate.local:~/
 ```
 كلمة سر StellarMate الافتراضية `smate`.
+
+> **إذا رُفض الاتصال:** خدمة SSH قد تكون مطفأة في StellarMate، ففعّلها من Terminal فيه بالأمر `sudo systemctl enable --now ssh`. وانتبه أن StellarMate يستخدم المنفذ **5624** بدل 22، فأضفه للأمر: `scp -P 5624 -r ...`. ومن خارج شبكة المرصد استخدم عنوان ZeroTier بدل `stellarmate.local`.
 
 **أو بفلاشة / مدير الملفات:** انسخ مجلد `roof` إلى StellarMate، ثم انقله من Terminal:
 ```bash
@@ -37,6 +39,7 @@ cd ~/roof && bash install.sh
 - يثبّت OpenCV وffmpeg، وهما للكاميرا (اختيارية).
 - يجعل السكربتات قابلة للتشغيل.
 - يجهّز خدمة مراقبة الكاميرا `roof-monitor`، ولا يشغّلها.
+- يشغّل خدمة `roof-mount`، وهي ترسل حالة Park التلسكوب للـ ESP كل 10 ثوانٍ، حتى ترفض الصفحة والريموت الإغلاق والتلسكوب غير Parked.
 
 ## 3) الإعدادات: `roof_config.py`
 
@@ -77,6 +80,7 @@ python3 ~/roof/roof_calibrate.py esp-close
    - خانة **Folder:** اضغط ثلاث مرات على الخانة **اليمنى** لتحديد النص، واكتب `/home/stellarmate/roof/scripts`، ثم اضغط زر **Set** الكبير المقابل لقائمة السكربتات. تأكد أن **الخانة الوسطى** تغيّرت.
    - لا تغيّر أسماء السكربتات.
    - خانة **Type:** اختر Roll off
+   - خانة **Snoop devices → Telescope:** اكتب اسم الحامل كما يظهر على تبويبه، مثل `EQMod Mount` (الافتراضي «Telescope Simulator»)، ثم اضغط **Set**
    - خانة **Mount Policy:** اختر Mount locks
    - من **Configuration** اضغط Save
 3. أوقف البروفايل وشغّله من جديد، فبعض الخيارات لا تُطبَّق إلا بعد إعادة التشغيل.
@@ -104,6 +108,12 @@ python3 ~/roof/roof_calibrate.py esp-close
 | التلسكوب يرفض Unpark | السقف مغلق. هذه حماية Dome locks |
 
 استخدم **Park و Unpark** فقط، ولا تستخدم زري Open وClose في سطر Motion.
+
+> **حماية Mount locks في Ekos ناقصة:** تمنع **Park** للقبة فقط، أما زر **Close** فيتجاوزها. لهذا تسأل السكربتات INDI بنفسها قبل كل إغلاق، وترفضه إذا كان التلسكوب غير Parked. تفحص الحامل المكتوب في `MOUNT_DEVICE` داخل `roof_config.py`:
+> ```bash
+> python3 -c "import roof_common as r; print(r.mount_parked())"   # True / False / None
+> ```
+> القيمة `None` تعني أن الحامل غير متصل في Ekos، أو أن الاسم لا يطابق.
 
 ## 8) الـ Scheduler
 
@@ -150,5 +160,7 @@ grep STATUS_SOURCE ~/roof/roof_config.py
 | الـ ESP يقول `unknown` | أعاد التشغيل أو تحدّث. صحح الحالة من صفحته (الإعدادات) |
 | `wrong ESP_USER / ESP_PASS` | كلمة السر في `roof_config.py` لا تطابق `secrets.yaml` |
 | `ESP not reachable` | تأكد من `ESP_HOST`، وأن StellarMate والـ ESP على نفس الشبكة |
+| `close REFUSED: the telescope ... is NOT parked` | الحماية تعمل: اعمل Park للتلسكوب ثم أغلق |
+| صفحة الـ ESP: «حالة التلسكوب غير معروفة» | خدمة `roof-mount` متوقفة أو الحامل غير متصل: `sudo systemctl status roof-mount` |
 
 </div>

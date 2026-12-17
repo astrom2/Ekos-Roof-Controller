@@ -27,4 +27,11 @@ inline float left(float pos, int dir, uint32_t t0, uint32_t now, float travel) {
   return dir > 0 ? travel - c : c;
 }
 
+// telescope park state reported by StellarMate: 0 unknown, 1 parked, 2 unparked.
+// A report older than stale_ms counts as unknown (StellarMate off / no Wi-Fi).
+inline int mount(int state, uint32_t at_ms, uint32_t now, uint32_t stale_ms) {
+  if (state == 0 || (uint32_t) (now - at_ms) > stale_ms) return 0;
+  return state;
+}
+
 }  // namespace roof
